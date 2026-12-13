@@ -2,7 +2,7 @@
  * @name LocalBlind
  * @author acequint0 & Freebuff
  * @description Turn off other people's video on your own screen only, for a set time or until you switch it back on. Nothing changes for anyone else. A short chat note can tell them, and if it cannot be sent you get a copy button.
- * @version 1.0.0
+ * @version 1.0.1
  */
 
 "use strict";
@@ -36,6 +36,7 @@ module.exports = class LocalBlind {
         this.unpatchUserMenu = null;
         this.unpatchChannelMenu = null;
         this._tagQueued = false;
+        this._marked = new Set();
         this._messageActions = undefined;
     }
 
@@ -141,19 +142,43 @@ module.exports = class LocalBlind {
      */
     injectStyles() {
         BdApi.DOM.removeStyle(PLUGIN_ID);
-        const rules = Object.keys(this.blind).map(
-            id => `video[data-localblind-user="${id}"] { visibility: hidden !important; }`
-        );
+        const rules = [];
+        for (const id of Object.keys(this.blind)) {
+            rules.push(`[data-localblind-user="${id}"] { visibility: hidden !important; }`);
+            rules.push(`[data-localblind-tile="${id}"] { position: relative !important; }`);
+            rules.push(`[data-localblind-tile="${id}"]::after { content: "Video off (LocalBlind)"; visibility: visible; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--background-secondary, #2b2d31); color: var(--text-muted, #b5bac1); font-size: 14px; z-index: 1; }`);
+        }
         if (rules.length) BdApi.DOM.addStyle(PLUGIN_ID, rules.join("\n"));
     }
 
     tagVideos() {
         const people = this.usersInCall();
         const meId = this.myId;
+        const marked = new Set();
+
         for (const video of document.querySelectorAll("video")) {
             const id = findUserId(video, people, meId);
-            if (id && video.dataset.localblindUser !== id) video.dataset.localblindUser = id;
+            if (!id) continue;
+
+            // Hide the video and the boxes around it, up to the tile. The
+            // video alone is not enough: the poster and the name plate stay.
+            const nodes = tileChain(video);
+            nodes.forEach((node, index) => {
+                if (node.dataset.localblindUser !== id) node.dataset.localblindUser = id;
+                marked.add(node);
+                if (index === nodes.length - 1 && node.dataset.localblindTile !== id) {
+                    node.dataset.localblindTile = id;
+                }
+            });
         }
+
+        // Clear old marks from tiles that are gone or belong to someone else.
+        for (const node of this._marked) {
+            if (marked.has(node)) continue;
+            delete node.dataset.localblindUser;
+            delete node.dataset.localblindTile;
+        }
+        this._marked = marked;
     }
 
     watchVideos() {
@@ -185,19 +210,34 @@ module.exports = class LocalBlind {
 
     /** People in the voice channel you are in now, with their display name. */
     usersInCall(channelId = this.voiceChannelId) {
-        if (!channelId) return [];
         const voice = BdApi.Webpack.getStore("VoiceStateStore");
         const users = BdApi.Webpack.getStore("UserStore");
+
         let states = {};
-        try {
-            states = voice?.getVoiceStatesForChannel?.(channelId) || {};
+        if (channelId) {
+            try {
+                states = voice?.getVoiceStatesForChannel?.(channelId) || {};
+            }
+            catch {
+                states = {};
+            }
         }
-        catch {
-            return [];
+
+        let ids = stateIds(states);
+
+        // Some Discord builds keep the list under a different key. If the
+        // channel list is empty, fall back to every voice state we can read.
+        if (!ids.length) {
+            try {
+                ids = stateIds(voice?.getVoiceStates?.() || {});
+            }
+            catch {
+                ids = [];
+            }
         }
 
         const out = [];
-        for (const id of Object.keys(states)) {
+        for (const id of ids) {
             const user = users?.getUser?.(id);
             if (user) out.push({ id, name: displayName(user) });
         }
@@ -215,7 +255,11 @@ module.exports = class LocalBlind {
 
     get voiceChannelId() {
         try {
-            return BdApi.Webpack.getStore("SelectedChannelStore")?.getVoiceChannelId?.() ?? null;
+            const selected = BdApi.Webpack.getStore("SelectedChannelStore")?.getVoiceChannelId?.();
+            if (selected) return selected;
+
+            const voice = BdApi.Webpack.getStore("VoiceStateStore");
+            return voice?.getVoiceState?.(this.myId)?.channelId ?? null;
         }
         catch {
             return null;
@@ -439,11 +483,21 @@ module.exports = class LocalBlind {
             const videos = [...document.querySelectorAll("video")];
             lines.push(`videos found: ${videos.length}`);
             videos.forEach((video, index) => {
-                let tile = video;
-                for (let depth = 0; depth < 3 && tile.parentElement; depth++) tile = tile.parentElement;
-                lines.push(`--- video ${index}: match=${findUserId(video, people, this.myId) || "none"}`);
+                const match = findUserId(video, people, this.myId);
+                const chain = tileChain(video);
+                lines.push(`--- video ${index}: match=${match || "none"} boxes=${chain.length}`);
                 lines.push(`src=${String(video.src).slice(0, 80)}`);
-                lines.push((tile?.outerHTML || "").slice(0, 3000));
+
+                let node = video;
+                for (let depth = 0; depth < 8 && node; depth++, node = node.parentElement) {
+                    const attrs = [...(node.attributes || [])]
+                        .map(attr => `${attr.name}=${attr.value.slice(0, 60)}`)
+                        .join(" ");
+                    lines.push(`  ^${depth} ${node.tagName?.toLowerCase?.()} ${attrs}`);
+                }
+
+                const tile = chain[chain.length - 1] || video;
+                lines.push(`tile html: ${(tile.outerHTML || "").slice(0, 1500)}`);
             });
 
             const report = lines.join("\n");
@@ -537,6 +591,33 @@ function findUserId(video, people, meId) {
         }
     }
     return null;
+}
+
+/** Reads user ids out of a voice state list, whatever shape it has. */
+function stateIds(states) {
+    if (!states) return [];
+    const list = states instanceof Map ? [...states.keys()] : Object.keys(states);
+    return list.filter(id => typeof id === "string" && /^\d{5,}$/.test(id));
+}
+
+/**
+ * The boxes around a video that make up one tile, from the video outwards.
+ * Stops before a box that holds another video, so the call grid stays.
+ */
+function tileChain(video) {
+    const nodes = [];
+    let node = video.parentElement;
+
+    for (let depth = 0; depth < 7 && node && node !== document.body; depth++, node = node.parentElement) {
+        if (node.querySelectorAll("video").length > 1) break;
+
+        const width = node.clientWidth;
+        const height = node.clientHeight;
+        if (width && height && width > window.innerWidth * 0.9) break;
+
+        nodes.push(node);
+    }
+    return nodes;
 }
 
 function displayName(user) {
